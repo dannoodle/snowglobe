@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snow globe</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1d1512; }
+  body { background: radial-gradient(ellipse at 50% 40%, #5b3524 0%, #33201a 45%, #150e0c 100%); }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas.held { cursor: grabbing; }
+  nav { position: fixed; left: 0; right: 0; bottom: max(16px, env(safe-area-inset-bottom)); display: flex; justify-content: center; gap: 10px; }
+  button { font: 16px Georgia, serif; color: #f6e3c0; background: #2a1914; border: 1px solid #8d6538; border-radius: 6px; padding: 9px 18px; cursor: pointer; }
+  @media (max-width: 480px) { nav { gap: 6px; } button { font-size: 14px; padding: 9px 10px; } }
+  button:hover { background: #44281e; }
+  button:focus-visible { outline: 2px solid #ffd98a; outline-offset: 3px; }
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="A snow globe with a cabin, a Christmas tree and a snowman. Drag it to shake it."></canvas>
+<nav>
+  <button id="shake">Shake</button>
+  <button id="vortex" aria-pressed="false">Vortex</button>
+  <button id="music" aria-pressed="false">Wind the music</button>
+  <button id="lights" aria-pressed="true">Lights</button>
+</nav>
+<script>
+// The scene is drawn in a fixed 800 x 900 space and scaled to the window.
+const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
+const W = 800, H = 900, CX = 400, CY = 370, R = 300;
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+let scale = 1, ox = 0, oy = 0, dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = innerWidth * dpr;
+  canvas.height = innerHeight * dpr;
+  scale = Math.min(innerWidth / W, (innerHeight - 60) / H);
+  ox = (innerWidth - W * scale) / 2;
+  oy = (innerHeight - 60 - H * scale) / 2;
+}
+addEventListener('resize', resize);
+resize();
+
+// ---------- Globe motion: follows the hand, springs back when released ----------
+const globe = { x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0, held: false };
+let turbulence = 0, autoShake = 0, lit = true, glow = 1, time = 0;
+const hat = { x: 0, ang: 0, y: 0, v: 0, spin: 0 };
+
+// ---------- Vortex: a funnel, narrow at the ground and wide at the top ----------
+const vortex = { on: false, power: 0 };
+const funnelX = y => 400 + Math.sin(time * .6) * 38 + Math.sin(time * 1.9 + y / 95) * 15;
+const funnelR = y => 12 + 112 * Math.pow(clamp((560 - y) / 410, 0, 1), 1.5);
+const spinRate = y => 4 + 130 / (funnelR(y) + 14);
+
+function rideVortex(f, dt) {
+  f.ang += spinRate(f.y) * dt;
+  f.grip = Math.min(1, f.grip + dt * 1.3);
+  const px = f.x;
+  const target = funnelX(f.y) + funnelR(f.y) * f.wide * Math.cos(f.ang);
+  f.x += (target - f.x) * Math.min(1, dt * (2 + 50 * f.grip * f.grip));
+  f.y -= f.lift * (.35 + .65 * f.grip) * dt;
+  f.vx = clamp((f.x - px) / dt, -260, 260);
+  // Over the top, or the wind has dropped: let go and drift down.
+  if (f.y < f.top || vortex.power < .25) {
+    f.ride = false;
+    f.vx *= 1.3;
+    f.vy = vortex.power < .25 ? 0 : -70;
+  }
+}
+
+// ---------- Snow ----------
+const ground = x => 508 + 9 * Math.sin(x / 70) + 5 * Math.sin(x / 31 + 1);
+const roofY = x => 375 + Math.abs(x - 285) * 0.62;
+
+const flakes = Array.from({ length: 1100 }, () => {
+  const a = rnd(0, Math.PI * 2), r = Math.sqrt(Math.random()) * (R - 12);
+  return { x: CX + Math.cos(a) * r, y: CY + Math.sin(a) * r, vx: 0, vy: 0,
+           z: Math.random(), size: rnd(1, 2.7), sway: rnd(0, 6.28), drift: rnd(.04, .2), rest: false,
+           ride: false, ang: 0, grip: 0, wide: rnd(.7, 1.12), lift: rnd(85, 190), top: rnd(125, 215) };
+});
+
+function landingY(f) {
+  // A few flakes at the cabin's depth come to rest on its roof.
+  if (f.z < 0.16 && Math.abs(f.x - 285) < 88 && f.y < roofY(f.x) + 8) return roofY(f.x) - 2;
+  return ground(f.x) + 4 + f.z * 125;
+}
+
+function stepSnow(dt, ax, ay) {
+  const jolt = Math.hypot(ax, ay);
+  const wake = clamp((jolt - 1500) / 12000, 0, 0.5);
+  for (const f of flakes) {
+    // The funnel gathers snow off the ground, and from the air low down.
+    if (!f.ride && vortex.power > .4 && (f.rest || f.y > 430) && Math.random() < dt * (f.rest ? .55 : 1.6) * vortex.power) {
+      f.ride = true; f.rest = false; f.grip = 0; f.ang = rnd(0, 6.28);
+    }
+    if (f.ride) { rideVortex(f, dt); continue; }
+    if (f.rest) {
+      if (Math.random() > wake) continue;
+      f.rest = false;
+      f.vy = -rnd(120, 900);
+      f.vx = rnd(-420, 420);
+    }
+    const dx = f.x - CX, dy = f.y - CY;
+    // Each flake rides its own eddies, and the current turns inward near the glass,
+    // so the snow spreads through the globe instead of being flung to the edge.
+    const inward = Math.max(0, Math.hypot(dx, dy) / R - .6) * 1.6;
+    const fx = turbulence * (-dy * .45 - dx * inward + 210 * Math.sin(f.y / 60 + time * 1.7 + f.sway * 2))
+             + Math.sin(time * 1.4 + f.sway) * 16;
+    const fy = turbulence * (dx * .45 - dy * inward + 210 * Math.cos(f.x / 60 - time * 1.3 + f.sway * 3))
+             + 26 + f.size * 13 + 190 * vortex.power; // spilled snow sinks back to feed the funnel
+    const drag = Math.min(1, 2.4 * dt);
+    f.vx += (fx - f.vx) * drag - ax * dt * f.drift;
+    f.vy += (fy - f.vy) * drag - ay * dt * f.drift;
+    const before = f.y;
+    f.x += f.vx * dt;
+    f.y += f.vy * dt;
+
+    // Stay inside the glass.
+    const ex = f.x - CX, ey = f.y - CY, d = Math.hypot(ex, ey), lim = R - 7;
+    if (d > lim) {
+      const nx = ex / d, ny = ey / d, vn = f.vx * nx + f.vy * ny;
+      f.x = CX + nx * lim;
+      f.y = CY + ny * lim;
+      if (vn > 0) { f.vx -= 1.4 * vn * nx; f.vy -= 1.4 * vn * ny; }
+    }
+    const land = landingY({ x: f.x, y: before, z: f.z });
+    if (f.vy > 0 && f.y >= land) {
+      f.y = land;
+      if (turbulence < 0.55) { f.rest = true; f.vx = f.vy = 0; }
+      else f.vy *= -0.5;
+    }
+  }
+}
+
+function step(dt) {
+  time += dt;
+  if (autoShake > 0) {
+    autoShake -= dt;
+    globe.tx = Math.sin(time * 27) * 65;
+    globe.ty = Math.cos(time * 21) * 28;
+    if (autoShake <= 0) globe.tx = globe.ty = 0;
+  }
+  const k = globe.held || autoShake > 0 ? 320 : 130, c = globe.held || autoShake > 0 ? 26 : 13;
+  const ax = (globe.tx - globe.x) * k - globe.vx * c;
+  const ay = (globe.ty - globe.y) * k - globe.vy * c;
+  globe.vx += ax * dt; globe.vy += ay * dt;
+  globe.x += globe.vx * dt; globe.y += globe.vy * dt;
+
+  const jolt = Math.hypot(ax, ay);
+  turbulence = clamp(turbulence + Math.max(0, jolt - 2500) * dt / 6500, 0, 1.6) * Math.exp(-dt * 0.55);
+  vortex.power += ((vortex.on ? 1 : 0) - vortex.power) * Math.min(1, dt * 1.6);
+  const hatFlying = vortex.power > .6;
+  if (hatFlying) {
+    const y = 487 + hat.y;
+    hat.ang += spinRate(y) * .7 * dt;
+    hat.spin = 1; hat.v = 0;
+    hat.y += (-185 + 28 * Math.sin(time * 1.1) - hat.y) * Math.min(1, dt * 1.3);
+    hat.x += (funnelX(y) - 360 + (funnelR(y) + 12) * Math.cos(hat.ang) - hat.x) * Math.min(1, dt * 7);
+  } else hat.x *= Math.exp(-dt * 5);
+  if (!hatFlying && jolt > 9000 && hat.y === 0) { hat.v = -rnd(230, 330); hat.spin = Math.random() < .5 ? -1 : 1; }
+  if (!hatFlying && (hat.v || hat.y)) {
+    hat.v += 420 * dt; hat.y += hat.v * dt;
+    if (hat.y >= 0) hat.x = hat.y = hat.v = 0;
+  }
+  glow += ((lit ? 1 : 0) - glow) * Math.min(1, dt * 5);
+  stepSnow(dt, ax, ay);
+}
+
+// ---------- Drawing ----------
+const stars = Array.from({ length: 70 }, () => ({ x: rnd(110, 690), y: rnd(80, 400), r: rnd(.5, 1.5), p: rnd(0, 6) }));
+function circle(x, y, r, fill) { ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fillStyle = fill; ctx.fill(); }
+function poly(points, fill) {
+  ctx.beginPath(); points.forEach(p => ctx.lineTo(p[0], p[1]));
+  ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
+}
+function halo(x, y, r, rgb, a) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, `rgba(${rgb},${a})`); g.addColorStop(1, `rgba(${rgb},0)`);
+  ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+}
+function hills(base, amp, wave, shift, fill) {
+  ctx.beginPath(); ctx.moveTo(90, 700);
+  for (let x = 90; x <= 710; x += 8) ctx.lineTo(x, base + amp * Math.sin(x / wave + shift));
+  ctx.lineTo(710, 700); ctx.fillStyle = fill; ctx.fill();
+}
+function pine(x, y, h, fill) {
+  for (let i = 0; i < 3; i++) {
+    const top = y - h + i * h * .25, w = h * (.17 + i * .07);
+    poly([[x, top], [x + w, top + h * .42], [x - w, top + h * .42]], fill);
+  }
+}
+
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 70, 0, 560);
+  g.addColorStop(0, '#0b1738'); g.addColorStop(.6, '#28477a'); g.addColorStop(1, '#7f8fb5');
+  ctx.fillStyle = g; ctx.fillRect(90, 60, 620, 640);
+  for (const s of stars) {
+    ctx.globalAlpha = .55 + .4 * Math.sin(time * 1.3 + s.p);
+    circle(s.x, s.y, s.r, '#fff');
+  }
+  ctx.globalAlpha = 1;
+  halo(520, 180, 120, '255,240,200', .35);
+  circle(520, 180, 31, '#fdf2d0');
+  circle(510, 172, 6, '#eadcb4'); circle(530, 190, 4, '#eadcb4');
+  hills(425, 26, 75, 1, '#54709f');
+  hills(465, 16, 52, 3, '#7892bb');
+  [[150, 480, 74], [188, 486, 98], [395, 484, 82], [428, 488, 62], [622, 482, 90], [655, 486, 66]]
+    .forEach(p => pine(p[0], p[1], p[2], '#233f5d'));
+}
+
+function drawCabin() {
+  // Chimney smoke
+  for (let i = 0; i < 7; i++) {
+    const t = (time * .16 + i / 7) % 1;
+    circle(332 + Math.sin(t * 5 + time * .5) * 9 * t + t * 22, 366 - t * 105, 5 + t * 13, `rgba(222,228,242,${.32 * (1 - t) * glow})`);
+  }
+  ctx.fillStyle = '#6e3a30'; ctx.fillRect(321, 368, 22, 48);
+  ctx.fillStyle = '#f4f8ff'; ctx.fillRect(318, 364, 28, 7);
+  ctx.fillStyle = '#7c4a2d'; ctx.fillRect(217, 425, 136, 92);
+  poly([[285, 380], [353, 426], [217, 426]], '#7c4a2d');
+  ctx.strokeStyle = '#5b321e'; ctx.lineWidth = 2;
+  for (let y = 436; y < 515; y += 13) { ctx.beginPath(); ctx.moveTo(217, y); ctx.lineTo(353, y); ctx.stroke(); }
+  poly([[285, 372], [376, 430], [370, 440], [285, 388], [200, 440], [194, 430]], '#f4f8ff');
+  // Door and wreath
+  ctx.fillStyle = '#9c2b2b'; ctx.fillRect(270, 459, 31, 58);
+  ctx.beginPath(); ctx.arc(285.5, 476, 7, 0, 7); ctx.strokeStyle = '#2f7a45'; ctx.lineWidth = 4; ctx.stroke();
+  circle(285.5, 483, 2.5, '#ffd261'); circle(296, 492, 2, '#ffd261');
+  for (const x of [230, 314]) {
+    ctx.fillStyle = '#25304a'; ctx.fillRect(x, 456, 27, 27);
+    ctx.globalAlpha = glow * (.93 + .07 * Math.sin(time * 9 + x) * Math.sin(time * 5));
+    ctx.fillStyle = '#ffcf6b'; ctx.fillRect(x, 456, 27, 27);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = '#f1e2c8'; ctx.lineWidth = 2.5; ctx.strokeRect(x, 456, 27, 27);
+    ctx.beginPath(); ctx.moveTo(x + 13.5, 456); ctx.lineTo(x + 13.5, 483); ctx.moveTo(x, 469.5); ctx.lineTo(x + 27, 469.5); ctx.stroke();
+    halo(x + 13, 470, 58, '255,195,90', .38 * glow);
+  }
+}
+
+function drawGround() {
+  ctx.beginPath(); ctx.moveTo(90, 700);
+  for (let x = 90; x <= 710; x += 6) ctx.lineTo(x, ground(x));
+  ctx.lineTo(710, 700);
+  const g = ctx.createLinearGradient(0, 500, 0, 670);
+  g.addColorStop(0, '#edf3ff'); g.addColorStop(1, '#a9bbdc');
+  ctx.fillStyle = g; ctx.fill();
+  // Light spilling out of the windows
+  ctx.save(); ctx.translate(285, 532); ctx.scale(1, .22);
+  halo(0, 0, 130, '255,190,90', .5 * glow); ctx.restore();
+}
+
+const COLOURS = ['255,86,74', '255,205,84', '92,190,255', '120,235,130'];
+function drawTree() {
+  const x = 487, base = 560;
+  ctx.save(); ctx.translate(x, base); ctx.scale(1, .2); halo(0, 0, 95, '40,60,110', .5); ctx.restore();
+  ctx.fillStyle = '#5d3a24'; ctx.fillRect(x - 9, base - 24, 18, 25);
+  const tiers = [[332, 34, 58], [370, 50, 66], [414, 66, 70], [462, 82, 78]];
+  for (let i = tiers.length - 1; i >= 0; i--) {
+    const [top, w, h] = tiers[i], b = top + h;
+    poly([[x, top], [x + w, b], [x + w * .5, b - 6], [x, b + 5], [x - w * .5, b - 6], [x - w, b]], i % 2 ? '#1e6140' : '#23704a');
+    ctx.strokeStyle = 'rgba(244,248,255,.9)'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x - w, b); ctx.lineTo(x - w * .5, b - 6); ctx.moveTo(x + w, b); ctx.lineTo(x + w * .5, b - 6); ctx.stroke();
+  }
+  let n = 0;
+  tiers.forEach(([top, w, h], i) => {
+    for (let j = 0; j <= i + 1; j++) {
+      const u = (j + .5) / (i + 2) * 2 - 1;
+      const bx = x + u * w * .72, by = top + h * .72 + (1 - u * u) * 7;
+      const rgb = COLOURS[n % 4], a = glow * (.55 + .45 * Math.sin(time * 2.2 + n++ * 1.9));
+      circle(bx, by, 3.8, '#48566a');
+      circle(bx, by, 3.8, `rgba(${rgb},${.35 * glow + .65 * a})`);
+      halo(bx, by, 19, rgb, .6 * a);
+    }
+  });
+  halo(x, 331, 45, '255,220,110', .7 * glow);
+  const star = [];
+  for (let i = 0; i < 10; i++) {
+    const a = -Math.PI / 2 + i * Math.PI / 5, r = i % 2 ? 6 : 14;
+    star.push([x + Math.cos(a) * r, 331 + Math.sin(a) * r]);
+  }
+  poly(star, '#ffd75e');
+  // Presents
+  for (const [px, py, w, h, box, bow] of [[425, 550, 30, 23, '#b8323a', '#ffe08a'], [522, 556, 36, 19, '#2d6fae', '#fff'], [508, 566, 22, 18, '#e1a72f', '#a62b35']]) {
+    ctx.fillStyle = box; ctx.fillRect(px, py, w, h);
+    ctx.fillStyle = bow; ctx.fillRect(px + w / 2 - 2, py, 4, h);
+    ctx.strokeStyle = bow; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(px + w / 2 - 5, py - 3, 5, 3, .5, 0, 7); ctx.ellipse(px + w / 2 + 5, py - 3, 5, 3, -.5, 0, 7); ctx.stroke();
+  }
+}
+
+function drawSnowman() {
+  const x = 360, y = 590;
+  ctx.save(); ctx.translate(x, y); ctx.scale(1, .2); halo(0, 0, 58, '40,60,110', .5); ctx.restore();
+  const ball = (cy, r) => {
+    const g = ctx.createRadialGradient(x - r * .4, cy - r * .4, r * .1, x, cy, r);
+    g.addColorStop(0, '#fff'); g.addColorStop(1, '#c3d1ea'); circle(x, cy, r, g);
+  };
+  ctx.strokeStyle = '#5b3b26'; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+  // He throws his arms up while the hat is in the air.
+  const lift = hat.y < 0 ? -34 : 0;
+  ctx.beginPath(); ctx.moveTo(x - 17, 540); ctx.lineTo(x - 45, 526 + lift); ctx.moveTo(x + 17, 540); ctx.lineTo(x + 45, 526 + lift); ctx.stroke();
+  ball(y - 24, 28); ball(y - 61, 20); ball(y - 91, 15);
+  circle(x - 5, y - 95, 2, '#1c1c26'); circle(x + 5, y - 95, 2, '#1c1c26');
+  poly([[x, y - 92], [x + 17, y - 88], [x, y - 87]], '#ef8432');
+  ctx.beginPath();
+  if (hat.y < 0) ctx.arc(x, y - 82, 2.5, 0, 7); else ctx.arc(x, y - 88, 7, .7, 2.2);
+  ctx.strokeStyle = '#1c1c26'; ctx.lineWidth = 1.7; ctx.stroke();
+  circle(x, y - 64, 2.2, '#1c1c26'); circle(x, y - 54, 2.2, '#1c1c26');
+  ctx.strokeStyle = '#c1303a'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.moveTo(x - 13, y - 78); ctx.quadraticCurveTo(x, y - 71, x + 13, y - 78); ctx.moveTo(x + 8, y - 75); ctx.lineTo(x + 13, y - 55); ctx.stroke();
+  ctx.save(); ctx.translate(x + hat.x, y - 103 + hat.y); ctx.rotate(hat.spin * hat.y * .012);
+  ctx.fillStyle = '#23232f'; ctx.fillRect(-17, -2, 34, 5); ctx.fillRect(-11, -23, 22, 23);
+  ctx.fillStyle = '#c1303a'; ctx.fillRect(-11, -8, 22, 5); ctx.restore();
+}
+
+function drawFlakes(front) {
+  ctx.fillStyle = '#fff';
+  for (const f of flakes) {
+    const depth = f.ride ? Math.sin(f.ang) * f.grip : 0;
+    if ((f.ride ? depth > 0 : f.z > .5) !== front) continue;
+    ctx.globalAlpha = f.rest ? .85 : .65 + f.z * .35;
+    const r = f.size * (.7 + f.z * .6);
+    // Tilt the rings slightly so the funnel reads as round.
+    ctx.beginPath(); ctx.arc(f.x, f.y + depth * funnelR(f.y) * .22, r * (1 + depth * .3), 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+let keyAngle = 0;
+function drawBase() {
+  // Wind-up key, on the right-hand side
+  ctx.save(); ctx.translate(655, 735);
+  ctx.fillStyle = '#a87932'; ctx.fillRect(-42, -5, 48, 10);
+  ctx.scale(1, Math.cos(keyAngle) * .85 + (Math.cos(keyAngle) < 0 ? -.15 : .15));
+  ctx.strokeStyle = '#e0b45c'; ctx.lineWidth = 8;
+  ctx.beginPath(); ctx.ellipse(18, -17, 12, 15, 0, 0, 7); ctx.ellipse(18, 17, 12, 15, 0, 0, 7); ctx.stroke();
+  ctx.restore();
+
+  const g = ctx.createLinearGradient(170, 0, 630, 0);
+  g.addColorStop(0, '#3a1710'); g.addColorStop(.3, '#8e4529'); g.addColorStop(.55, '#74341f'); g.addColorStop(1, '#2d110c');
+  ctx.beginPath(); ctx.moveTo(212, 632);
+  ctx.bezierCurveTo(205, 700, 180, 740, 158, 792); ctx.quadraticCurveTo(400, 850, 642, 792);
+  ctx.bezierCurveTo(620, 740, 595, 700, 588, 632); ctx.quadraticCurveTo(400, 690, 212, 632);
+  ctx.fillStyle = g; ctx.fill();
+  ctx.strokeStyle = '#d6a24e'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.moveTo(210, 634); ctx.quadraticCurveTo(400, 692, 590, 634); ctx.stroke();
+  ctx.lineWidth = 9; ctx.beginPath(); ctx.moveTo(158, 792); ctx.quadraticCurveTo(400, 850, 642, 792); ctx.stroke();
+  // Plaque
+  const p = ctx.createLinearGradient(0, 708, 0, 780);
+  p.addColorStop(0, '#f2d287'); p.addColorStop(1, '#b3813a');
+  ctx.beginPath(); ctx.ellipse(400, 746, 128, 36, 0, 0, 7); ctx.fillStyle = p; ctx.fill();
+  ctx.strokeStyle = '#7a5220'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = '#4b2d10'; ctx.textAlign = 'center';
+  ctx.font = 'italic 25px Georgia, serif'; ctx.fillText('Merry Christmas', 400, 749);
+  ctx.font = '16px Georgia, serif'; ctx.fillText('2026', 400, 770);
+}
+
+function drawGlass() {
+  const g = ctx.createRadialGradient(CX - 40, CY - 50, R * .55, CX, CY, R);
+  g.addColorStop(0, 'rgba(190,220,255,0)'); g.addColorStop(.85, 'rgba(170,205,255,.08)'); g.addColorStop(1, 'rgba(215,232,255,.42)');
+  circle(CX, CY, R, g);
+  ctx.lineCap = 'round'; ctx.strokeStyle = 'rgba(255,255,255,.42)';
+  ctx.lineWidth = 13; ctx.beginPath(); ctx.arc(CX, CY, R - 29, 3.5, 4.25); ctx.stroke();
+  ctx.lineWidth = 9; ctx.beginPath(); ctx.arc(CX, CY, R - 29, 4.36, 4.45); ctx.stroke();
+  ctx.lineWidth = 5; ctx.strokeStyle = 'rgba(255,255,255,.16)';
+  ctx.beginPath(); ctx.arc(CX, CY, R - 20, .1, .75); ctx.stroke();
+  ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(230,240,255,.6)';
+  ctx.beginPath(); ctx.arc(CX, CY, R, 0, 7); ctx.stroke();
+}
+
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(scale * dpr, 0, 0, scale * dpr, ox * dpr, oy * dpr);
+  // The shadow stays on the table and softens as the globe is lifted.
+  ctx.save(); ctx.translate(400 + globe.x, 815); ctx.scale(1, .13);
+  halo(0, 0, 330, '0,0,0', clamp(.75 + globe.y / 300, .2, .8)); ctx.restore();
+
+  ctx.save();
+  ctx.translate(globe.x, globe.y);
+  ctx.translate(400, 800); ctx.rotate(clamp(globe.vx / 7000, -.16, .16)); ctx.translate(-400, -800);
+  ctx.save();
+  ctx.beginPath(); ctx.arc(CX, CY, R, 0, 7); ctx.clip();
+  drawSky(); drawCabin(); drawGround(); drawFlakes(false);
+  drawTree(); drawSnowman(); drawFlakes(true);
+  ctx.restore();
+  drawGlass(); drawBase();
+  ctx.restore();
+}
+
+// ---------- Music box: "Silent Night" (Gruber, 1818) ----------
+// [semitones above middle C, length in eighth notes]
+const G = 7, A = 9, B = 11, C = 12, D = 14, E = 4, F = 5;
+const TUNE = [[G,3],[A,1],[G,2],[E,6],[G,3],[A,1],[G,2],[E,6],[D,4],[D,2],[B,6],[C,4],[C,2],[G,6],
+  [A,4],[A,2],[C,3],[B,1],[A,2],[G,3],[A,1],[G,2],[E,6],[A,4],[A,2],[C,3],[B,1],[A,2],[G,3],[A,1],[G,2],[E,6],
+  [D,4],[D,2],[17,3],[D,1],[B,2],[C,6],[16,6],[C,3],[G,1],[E,2],[G,3],[F,1],[2,2],[0,12]];
+const CHORDS = { C: [0, 7, 16], G: [-5, 2, 11], F: [-7, 0, 9] };
+const BARS = 'CCCCGGCCFFCCFFCCGGCCCGCC';
+let audio = null, out = null, playing = false, timer = 0, nextNote = 0, pos = 0;
+const melodyAt = new Map();
+let total = 0;
+for (const [n, len] of TUNE) { melodyAt.set(total, n); total += len; }
+
+function pluck(semi, when, vol) {
+  const f = 523.25 * 2 ** (semi / 12);
+  [[1, 1, 1.9], [2.99, .22, .7], [5.4, .08, .25]].forEach(([mult, level, decay]) => {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = f * mult;
+    g.gain.setValueAtTime(0, when);
+    g.gain.linearRampToValueAtTime(vol * level, when + .004);
+    g.gain.exponentialRampToValueAtTime(.0001, when + decay);
+    o.connect(g).connect(out); o.start(when); o.stop(when + decay);
+  });
+}
+// Browsers pause audio after sleep, a headphone change or a call, and don't always restart it.
+function wakeAudio() {
+  if (playing && audio.state !== 'running') audio.resume().catch(() => {});
+}
+addEventListener('pointerdown', wakeAudio);
+addEventListener('keydown', wakeAudio);
+document.addEventListener('visibilitychange', wakeAudio);
+
+function schedule() {
+  wakeAudio();
+  // After a long gap, carry on from here instead of rushing through the missed notes.
+  if (nextNote < audio.currentTime) nextNote = audio.currentTime + .05;
+  while (nextNote < audio.currentTime + .3) {
+    if (melodyAt.has(pos)) pluck(melodyAt.get(pos), nextNote, .2);
+    const chord = CHORDS[BARS[Math.floor(pos / 6)]];
+    if (pos % 2 === 0) pluck(chord[(pos % 6) / 2] - 12, nextNote, .06);
+    pos = (pos + 1) % total;
+    // Like a real spring, it slows down towards the end, then winds on again.
+    // The vortex hurries it along.
+    nextNote += (.29 + Math.max(0, pos - total + 14) * .014) * (1 - .35 * vortex.power);
+  }
+}
+const musicButton = document.getElementById('music'), lightsButton = document.getElementById('lights');
+function toggleMusic() {
+  playing = !playing;
+  musicButton.setAttribute('aria-pressed', playing);
+  musicButton.textContent = playing ? 'Stop the music' : 'Wind the music';
+  clearInterval(timer);
+  if (playing) {
+    // A fresh context for every winding, so a stuck one can always be cleared.
+    if (audio) audio.close().catch(() => {});
+    audio = new (window.AudioContext || window.webkitAudioContext)();
+    audio.resume();
+    out = audio.createGain(); out.connect(audio.destination);
+    pos = 0; nextNote = audio.currentTime + .15;
+    schedule(); timer = setInterval(schedule, 60);
+  } else {
+    out.gain.setTargetAtTime(0, audio.currentTime, .12);
+  }
+}
+function toggleLights() { lit = !lit; lightsButton.setAttribute('aria-pressed', lit); }
+const vortexButton = document.getElementById('vortex');
+vortexButton.onclick = () => {
+  vortex.on = !vortex.on;
+  vortexButton.setAttribute('aria-pressed', vortex.on);
+  vortexButton.textContent = vortex.on ? 'Calm the vortex' : 'Vortex';
+};
+function shake() { autoShake = .85; }
+musicButton.onclick = toggleMusic;
+lightsButton.onclick = toggleLights;
+document.getElementById('shake').onclick = shake;
+
+// ---------- Hands ----------
+let start = null, moved = 0;
+canvas.addEventListener('pointerdown', e => {
+  const x = (e.clientX - ox) / scale, y = (e.clientY - oy) / scale;
+  const onGlobe = Math.hypot(x - CX, y - CY) < R || (x > 150 && x < 700 && y > 630 && y < 830);
+  if (!onGlobe) return;
+  start = { x, y }; moved = 0; autoShake = 0;
+  globe.held = true; canvas.classList.add('held'); canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e => {
+  if (!start) return;
+  const x = (e.clientX - ox) / scale - start.x, y = (e.clientY - oy) / scale - start.y;
+  moved = Math.max(moved, Math.hypot(x, y));
+  globe.tx = clamp(x, -260, 260); globe.ty = clamp(y, -200, 25);
+});
+function release(e) {
+  if (!start) return;
+  if (e.type === 'pointerup' && moved < 6) {
+    if (start.x > 620 && start.y > 680) toggleMusic();
+    else if (start.x > 190 && start.x < 580 && start.y > 320 && start.y < 580) toggleLights();
+  }
+  start = null; globe.held = false; globe.tx = globe.ty = 0; canvas.classList.remove('held');
+}
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+
+let last = performance.now();
+function frame(now) {
+  let dt = Math.min(.05, (now - last) / 1000); last = now;
+  if (playing) keyAngle += dt * (1.6 + 3 * vortex.power);
+  for (; dt > 0; dt -= 1 / 120) step(Math.min(dt, 1 / 120));
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
